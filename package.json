@@ -41,6 +41,7 @@
     "test": "vitest",
     "test:ui": "vitest --ui",
     "test:run": "vitest run",
+    "test:cli": "npm run build:cli && node --test tests/*.test.mjs",
     "test:coverage": "vitest run --coverage",
     "generate-demos": "node scripts/generate-demo-pdfs.mjs",
     "prepare": "husky",

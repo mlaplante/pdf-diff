@@ -17,11 +17,14 @@ import { computeTextDiff, computeStats } from './utils/diffUtils';
 import type { DiffPart, DiffStats } from './utils/diffUtils';
 import { validatePDFFile } from './utils/validation';
 import { exportDiffToPDF } from './utils/exportUtils';
+import { alignPages, pageMatchLabel } from './utils/pageAlignment';
+import type { PageMatch } from './utils/pageAlignment';
 import './App.css';
 import pdfIcon from '/pdf-icon.svg';
 
 interface PageDiffResult {
   pageNumber: number;
+  match: PageMatch;
   parts: DiffPart[];
   originalText: string;
   modifiedText: string;
@@ -38,6 +41,7 @@ function App() {
   const [viewMode, setViewMode] = useState<ViewMode>('side-by-side');
   const [currentPage, setCurrentPage] = useState(1);
   const [showAllPages, setShowAllPages] = useState(false);
+  const [contentAligned, setContentAligned] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => {
     const savedTheme = localStorage.getItem('pdf-diff-theme') as Theme;
     return savedTheme || 'system';
@@ -50,6 +54,7 @@ function App() {
 
   const handleOriginalFile = useCallback(async (file: File) => {
     setOriginalFile(file);
+    setCurrentPage(1);
     setError(null);
     
     // Validate file first
@@ -74,6 +79,7 @@ function App() {
 
   const handleModifiedFile = useCallback(async (file: File) => {
     setModifiedFile(file);
+    setCurrentPage(1);
     setError(null);
     
     // Validate file first
@@ -128,6 +134,7 @@ function App() {
       // Set files
       setOriginalFile(originalFile);
       setModifiedFile(modifiedFile);
+      setCurrentPage(1);
       
       // Process PDFs
       const [originalDoc, modifiedDoc] = await Promise.all([
@@ -146,12 +153,16 @@ function App() {
     }
   }, []);
 
+  const matches = useMemo(() => originalDoc && modifiedDoc
+    ? alignPages(originalDoc.pages, modifiedDoc.pages, contentAligned)
+    : [], [originalDoc, modifiedDoc, contentAligned]);
+
   const { diffParts, stats, totalPages, allPagesDiffs } = useMemo(() => {
     if (!originalDoc || !modifiedDoc) {
       return { diffParts: null, stats: null, totalPages: 0, allPagesDiffs: null };
     }
 
-    const maxPages = Math.max(originalDoc.totalPages, modifiedDoc.totalPages);
+    const maxPages = matches.length;
     
     if (showAllPages) {
       // Compute diffs for all pages
@@ -159,13 +170,15 @@ function App() {
       const allStats: DiffStats[] = [];
       
       for (let i = 0; i < maxPages; i++) {
-        const originalText = originalDoc.pages[i]?.text || '';
-        const modifiedText = modifiedDoc.pages[i]?.text || '';
+        const match = matches[i];
+        const originalText = originalDoc.pages[(match.originalPage ?? 0) - 1]?.text || '';
+        const modifiedText = modifiedDoc.pages[(match.modifiedPage ?? 0) - 1]?.text || '';
         const parts = computeTextDiff(originalText, modifiedText);
         const pageStats = computeStats(parts);
         
         allDiffs.push({
           pageNumber: i + 1,
+          match,
           parts,
           originalText,
           modifiedText,
@@ -200,9 +213,9 @@ function App() {
       };
     } else {
       // Single page mode
-      const pageIndex = currentPage - 1;
-      const originalText = originalDoc.pages[pageIndex]?.text || '';
-      const modifiedText = modifiedDoc.pages[pageIndex]?.text || '';
+      const match = matches[currentPage - 1];
+      const originalText = originalDoc.pages[(match?.originalPage ?? 0) - 1]?.text || '';
+      const modifiedText = modifiedDoc.pages[(match?.modifiedPage ?? 0) - 1]?.text || '';
       const parts = computeTextDiff(originalText, modifiedText);
       const diffStats = computeStats(parts);
 
@@ -213,13 +226,13 @@ function App() {
         allPagesDiffs: null as PageDiffResult[] | null
       };
     }
-  }, [originalDoc, modifiedDoc, currentPage, showAllPages]);
+  }, [originalDoc, modifiedDoc, currentPage, showAllPages, matches]);
 
   const handleExport = useCallback(() => {
     if (!originalDoc || !modifiedDoc) return;
     
-    exportDiffToPDF(originalDoc, modifiedDoc);
-  }, [originalDoc, modifiedDoc]);
+    exportDiffToPDF(originalDoc, modifiedDoc, matches, contentAligned);
+  }, [originalDoc, modifiedDoc, matches, contentAligned]);
 
   const showComparison = originalDoc && modifiedDoc && (diffParts || allPagesDiffs);
 
@@ -305,6 +318,16 @@ function App() {
               </div>
             </div>
 
+            <label className="show-all-checkbox">
+              <input type="checkbox" checked={contentAligned} onChange={e => {
+                setContentAligned(e.target.checked);
+                setCurrentPage(1);
+              }} />
+              <span>Align pages by text (beta)</span>
+            </label>
+            {contentAligned && (
+              <p>Only unique text anchors are matched confidently. Other pairings and insertions/deletions are estimates; blank or image-only pages cannot be verified without OCR. Even matching text does not verify visual content.</p>
+            )}
             {stats && <DiffStatsComponent {...stats} />}
 
             {totalPages > 1 && (
@@ -326,13 +349,16 @@ function App() {
               </div>
             )}
 
+            {contentAligned && !showAllPages && matches[currentPage - 1] && (
+              <p>{pageMatchLabel(matches[currentPage - 1])}{matches[currentPage - 1].uncertain ? ' (estimated)' : ''}</p>
+            )}
             {showAllPages ? (
               allPagesDiffs ? (
                 <div className="all-pages-view">
-                  {allPagesDiffs.map(({ pageNumber, parts, originalText, modifiedText, stats: pageStats }) => (
+                  {allPagesDiffs.map(({ pageNumber, match, parts, originalText, modifiedText, stats: pageStats }) => (
                     <div key={pageNumber} className="page-section">
                       <div className="page-section-header">
-                        <h3>Page {pageNumber}</h3>
+                        <h3>{contentAligned ? `${pageMatchLabel(match)}${match.uncertain ? ' (estimated)' : ''}` : `Page ${pageNumber}`}</h3>
                         <div className="page-stats">
                           <span className="stat-badge additions">+{pageStats.additions}</span>
                           <span className="stat-badge deletions">-{pageStats.deletions}</span>
@@ -353,8 +379,8 @@ function App() {
                 <DiffView
                   parts={diffParts}
                   mode={viewMode}
-                  originalText={originalDoc?.pages[currentPage - 1]?.text || ''}
-                  modifiedText={modifiedDoc?.pages[currentPage - 1]?.text || ''}
+                  originalText={originalDoc?.pages[(matches[currentPage - 1]?.originalPage ?? 0) - 1]?.text || ''}
+                  modifiedText={modifiedDoc?.pages[(matches[currentPage - 1]?.modifiedPage ?? 0) - 1]?.text || ''}
                 />
               )
             )}
